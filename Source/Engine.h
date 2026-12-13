@@ -179,7 +179,7 @@ struct BandInfo
 class Engine
 {
 public:
-    static constexpr int kMaxBands = 6;
+    static constexpr int kMaxBands = 10;
     static constexpr int kTick = 16;     // control rate: every 16 samples
     static constexpr double kLookaheadMs = 5.0;
 
@@ -207,9 +207,15 @@ public:
 
     // A new analysis arrived: keep bands that are still there (they keep what they learned),
     // fade out the ones that went away, start new ones.
+    // Locked bands (learned in an earlier section, or added on purpose) never fade out here:
+    // new bands are added beside them.
     void applyAnalysis (const AnalysisResult& r)
     {
-        if (r.lowCutHz > 0) lowCutHz = r.lowCutHz;
+        bool anyLocked = false;
+        for (auto& s : slots) if (s.active && s.locked) anyLocked = true;
+        if (r.lowCutHz > 0)
+            lowCutHz = (anyLocked && lowCutHz > 0) ? std::min (lowCutHz, (double) r.lowCutHz) : (double) r.lowCutHz;
+
         bool used[kMaxBands] {};
         for (int i = 0; i < r.numBands; ++i)
         {
@@ -226,6 +232,7 @@ public:
             {
                 auto& s = slots[(size_t) best];
                 used[best] = true;
+                if (s.locked && sp.residual < s.spec.residual) continue;   // keep the stronger reading
                 s.target = sp;
                 s.spec.kind = sp.kind; s.spec.maxCut = sp.maxCut; s.spec.residual = sp.residual;
                 s.spec.note1 = sp.note1; s.spec.note2 = sp.note2; s.spec.harmonic = sp.harmonic;
@@ -233,25 +240,49 @@ public:
             }
             else
             {
-                // queue it on a free slot, or on one that is going away
+                // queue it on a free slot, on one that is going away, or in place of the weakest locked one
                 int free = -1;
                 for (int j = 0; j < kMaxBands && free < 0; ++j) if (! slots[(size_t) j].active && ! used[j]) free = j;
                 if (free < 0)
-                    for (int j = 0; j < kMaxBands && free < 0; ++j) if (! used[j] && ! isInResult (r, slots[(size_t) j])) free = j;
+                    for (int j = 0; j < kMaxBands && free < 0; ++j)
+                        if (! used[j] && ! slots[(size_t) j].locked && ! isInResult (r, slots[(size_t) j])) free = j;
+                if (free < 0)
+                {
+                    double weakest = sp.residual - 1.0;
+                    for (int j = 0; j < kMaxBands; ++j)
+                    {
+                        const auto& s = slots[(size_t) j];
+                        if (used[j] || ! s.locked || sameClass (s.spec, sp) == false) continue;
+                        if (s.spec.residual < weakest) { weakest = s.spec.residual; free = j; }
+                    }
+                }
                 if (free < 0) continue;
                 used[free] = true;
                 auto& s = slots[(size_t) free];
-                if (s.active) { s.retiring = true; s.pending = true; s.next = sp; }
-                else          { s.spec = sp; s.target = sp; s.enabled = true; configure (s, true); s.active = true; }
+                if (s.active) { s.retiring = true; s.pending = true; s.next = sp; s.locked = false; }
+                else          { s.spec = sp; s.target = sp; s.enabled = true; s.locked = false; configure (s, true); s.active = true; }
             }
         }
         for (int j = 0; j < kMaxBands; ++j)
-            if (! used[j] && slots[(size_t) j].active) slots[(size_t) j].retiring = true;
+            if (! used[j] && slots[(size_t) j].active && ! slots[(size_t) j].locked) slots[(size_t) j].retiring = true;
+    }
+
+    // Keep everything learned so far when more is learned (Add section, whole song).
+    void lockAll()   { for (auto& s : slots) if (s.active && ! s.retiring) s.locked = true; }
+    void unlockAll() { for (auto& s : slots) s.locked = false; }
+
+    // Right-click > Remove: the band fades out and its slot is freed.
+    void removeBand (int i)
+    {
+        if (i < 0 || i >= kMaxBands) return;
+        auto& s = slots[(size_t) i];
+        if (! s.active) return;
+        s.locked = false; s.pending = false; s.retiring = true;
     }
 
     void clearBands()
     {
-        for (auto& s : slots) { s.active = false; s.pending = false; s.retiring = false; s.cut = 0; s.gPrev = s.gNow = 1; }
+        for (auto& s : slots) { s.active = false; s.pending = false; s.retiring = false; s.locked = false; s.cut = 0; s.gPrev = s.gNow = 1; }
         lowCutHz = 0;
     }
 
@@ -261,6 +292,7 @@ public:
         auto& s = slots[(size_t) i];
         s.spec = s.target = b.spec;
         s.enabled = b.enabled;
+        s.locked = false; s.retiring = false; s.pending = false;
         configure (s, true);
         s.thr = b.threshold;
         s.n = b.learnTicks;
@@ -380,7 +412,7 @@ public:
 private:
     struct Slot
     {
-        bool active = false, retiring = false, pending = false, enabled = true;
+        bool active = false, retiring = false, pending = false, enabled = true, locked = false;
         BandSpec spec, target, next;
         double fCur = 1000;
         SVF det, ref, detHp;
@@ -390,6 +422,12 @@ private:
         double gate = 1, cut = 0, gPrev = 1, gNow = 1;
         double att = 0.01, rel = 0.1;
     };
+
+    static bool sameClass (const BandSpec& a, const BandSpec& b)
+    {
+        auto cls = [] (const BandSpec& x) { return x.kind <= BandSpec::roomResonance ? 0 : x.kind; };
+        return cls (a) == cls (b);
+    }
 
     static bool isInResult (const AnalysisResult& r, const Slot& s)
     {

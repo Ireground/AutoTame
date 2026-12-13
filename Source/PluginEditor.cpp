@@ -139,6 +139,33 @@ juce::Label* LookAndFeel::createSliderTextBox (juce::Slider& s)
 }
 
 //==============================================================================
+void atui::showRemoveMenu (AutoTameProcessor& proc, int slot, const at::BandSpec& spec, juce::Component* target)
+{
+    juce::PopupMenu m;
+    m.addSectionHeader (bandName (spec));
+    m.addItem (1, "Remove this correction");
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target).withMousePosition(),
+                     [&proc, slot] (int r) { if (r == 1) proc.removeBand (slot); });
+}
+
+void SpectrumDisplay::mouseDown (const juce::MouseEvent& e)
+{
+    if (! e.mods.isPopupMenu()) return;
+    int best = -1; float bestD = 12.0f * scale;
+    for (int i = 0; i < at::Engine::kMaxBands; ++i)
+    {
+        const auto& b = snap.bands[(size_t) i];
+        if (! b.active) continue;
+        const float x = xForHz (b.spec.freq), y = yForDb (-b.cutDb);
+        const float d = e.position.getDistanceFrom ({ x, y });
+        const float dx = std::abs (e.position.x - x);   // the stem counts too
+        const float dd = std::min (d, (e.position.y >= yForDb (0) - 4 * scale && e.position.y <= y + 4 * scale) ? dx : d);
+        if (dd < bestD) { bestD = dd; best = i; }
+    }
+    if (best >= 0) atui::showRemoveMenu (proc, best, snap.bands[(size_t) best].spec, this);
+}
+
+//==============================================================================
 SpectrumDisplay::SpectrumDisplay (AutoTameProcessor& p) : proc (p)
 {
     fftData.assign (4096, 0.0f);
@@ -351,6 +378,14 @@ void BandList::update (const UiSnapshot& s, float amt, bool lc)
     repaint();
 }
 
+float BandList::rowHeight() const
+{
+    auto a = getLocalBounds().toFloat().reduced (8.0f * scale);
+    a.removeFromTop (22.0f * scale);
+    const float fit = a.getHeight() / (float) std::max<size_t> (1, rows.size());
+    return juce::jlimit (26.0f * scale, 40.0f * scale, fit);
+}
+
 juce::Rectangle<float> BandList::rowBounds (int r) const
 {
     auto a = getLocalBounds().toFloat().reduced (8.0f * scale);
@@ -391,6 +426,12 @@ void BandList::mouseMove (const juce::MouseEvent& e)
 void BandList::mouseDown (const juce::MouseEvent& e)
 {
     int r; const int part = partAt (e.position, r);
+    if (r >= 0 && e.mods.isPopupMenu())
+    {
+        const auto& row = rows[(size_t) r];
+        if (! row.lowCut) atui::showRemoveMenu (proc, row.slot, snap.bands[(size_t) row.slot].spec, this);
+        return;
+    }
     if (r < 0 || part == 0) return;
     const auto& row = rows[(size_t) r];
     if (row.lowCut)
@@ -430,7 +471,7 @@ void BandList::paint (juce::Graphics& g)
     {
         g.setColour (textDim);
         g.setFont (juce::FontOptions (13.0f * s));
-        g.drawFittedText ("Nothing learned yet.\nPress LEARN and play the vocal.", bounds.reduced (16 * s).toNearestInt(), juce::Justification::centred, 3);
+        g.drawFittedText ("Nothing learned yet.\nPress WHOLE SONG, or LEARN and play the vocal.", bounds.reduced (16 * s).toNearestInt(), juce::Justification::centred, 3);
         return;
     }
 
@@ -438,7 +479,7 @@ void BandList::paint (juce::Graphics& g)
     for (int r = 0; r < (int) rows.size(); ++r)
     {
         const auto rb = rowBounds (r);
-        if (rb.getBottom() > bounds.getBottom()) break;
+        if (rb.getBottom() > bounds.getBottom() + 1.0f) break;
         const auto& row = rows[(size_t) r];
 
         bool enabled; juce::Colour col; juce::String name, detail; float cut = 0, maxCut = 0;
@@ -470,10 +511,22 @@ void BandList::paint (juce::Graphics& g)
         auto meter = body.removeFromRight (96.0f * s);
         g.setColour (enabled ? text : textDim);
         g.setFont (juce::FontOptions (13.0f * s, juce::Font::bold));
-        g.drawText (name, body.withTrimmedBottom (body.getHeight() * 0.45f), juce::Justification::bottomLeft, true);
-        g.setColour (textDim);
-        g.setFont (juce::FontOptions (10.5f * s));
-        g.drawText (detail, body.withTrimmedTop (body.getHeight() * 0.55f), juce::Justification::topLeft, true);
+        if (rb.getHeight() < 31.0f * s)
+        {
+            // compact row (many corrections): name and detail on one line
+            const float nw = juce::GlyphArrangement::getStringWidth (juce::FontOptions (13.0f * s, juce::Font::bold), name) + 10.0f * s;
+            g.drawText (name, body, juce::Justification::centredLeft, true);
+            g.setColour (textDim);
+            g.setFont (juce::FontOptions (10.5f * s));
+            g.drawText (detail, body.withTrimmedLeft (nw), juce::Justification::centredLeft, true);
+        }
+        else
+        {
+            g.drawText (name, body.withTrimmedBottom (body.getHeight() * 0.45f), juce::Justification::bottomLeft, true);
+            g.setColour (textDim);
+            g.setFont (juce::FontOptions (10.5f * s));
+            g.drawText (detail, body.withTrimmedTop (body.getHeight() * 0.55f), juce::Justification::topLeft, true);
+        }
 
         if (row.lowCut)
         {
@@ -546,10 +599,28 @@ AutoTameEditor::AutoTameEditor (AutoTameProcessor& p)
     output.slider.setTooltip ("Output level.");
 
     learnBtn.setColour (juce::TextButton::buttonOnColourId, accent);
-    learnBtn.setTooltip ("Press, then play the vocal (a full verse or the whole song). Press again when it's done.");
+    learnBtn.setTooltip ("Starts over: press, then play a part of the vocal. Press again when it's done.");
     learnBtn.onClick = [this]
     {
-        if (proc.isLearning()) proc.stopLearning(); else proc.startLearning();
+        if (proc.isLearning() && proc.getLearnMode() == AutoTameProcessor::modeFresh) proc.stopLearning();
+        else proc.startLearning (false);
+    };
+    addBtn.setColour (juce::TextButton::buttonOnColourId, accent);
+    addBtn.setTooltip ("Learn another section and ADD its corrections to the ones you have. Nothing learned before is lost.");
+    addBtn.onClick = [this]
+    {
+        if (proc.isLearning() && proc.getLearnMode() == AutoTameProcessor::modeAdd) proc.stopLearning();
+        else proc.startLearning (true);
+    };
+    wholeBtn.setColour (juce::TextButton::buttonOnColourId, accent);
+    wholeBtn.setTooltip ("Learns the whole song in one go. In REAPER it reads this track's audio, no playback needed. "
+                         "Otherwise press play and let the song run: it stops by itself at the end.");
+    wholeBtn.onClick = [this]
+    {
+        const int ws = proc.getWholeState();
+        if (ws != AutoTameProcessor::wholeIdle) proc.cancelWholeSong();
+        else if (proc.isLearning() && proc.getLearnMode() == AutoTameProcessor::modeWhole) proc.stopLearning();
+        else proc.startWholeSong();
     };
     keepBtn.setClickingTogglesState (true);
     keepBtn.setColour (juce::TextButton::buttonOnColourId, accent);
@@ -594,7 +665,7 @@ AutoTameEditor::AutoTameEditor (AutoTameProcessor& p)
         };
     }
 
-    for (auto* b : { &learnBtn, &keepBtn, &clearBtn, &saveBtn, &loadBtn, &deltaBtn, &lowCutBtn, &autoGainBtn })
+    for (auto* b : { &learnBtn, &addBtn, &wholeBtn, &keepBtn, &clearBtn, &saveBtn, &loadBtn, &deltaBtn, &lowCutBtn, &autoGainBtn })
         addAndMakeVisible (*b);
     for (auto& b : speedBtns) addAndMakeVisible (b);
 
@@ -669,31 +740,58 @@ void AutoTameEditor::timerCallback()
     int nb = 0;
     for (auto& b : snap.bands) if (b.active) ++nb;
     const bool learning = proc.isLearning();
-    learnBtn.setToggleState (learning, juce::dontSendNotification);
-    learnBtn.setButtonText (learning ? "STOP LEARNING" : (nb > 0 ? "LEARN AGAIN" : "LEARN"));
+    const int mode = proc.getLearnMode();
+    const int ws = proc.getWholeState();
+    const bool fresh = learning && mode == AutoTameProcessor::modeFresh;
+    const bool adding = learning && mode == AutoTameProcessor::modeAdd;
+    const bool wholeListening = learning && mode == AutoTameProcessor::modeWhole;
+    const bool wholeBusy = ws != AutoTameProcessor::wholeIdle || wholeListening;
+
+    learnBtn.setToggleState (fresh, juce::dontSendNotification);
+    learnBtn.setButtonText (fresh ? "STOP LEARNING" : (nb > 0 ? "LEARN AGAIN" : "LEARN"));
+    addBtn.setToggleState (adding, juce::dontSendNotification);
+    addBtn.setButtonText (adding ? "STOP ADDING" : "ADD SECTION");
+    wholeBtn.setToggleState (wholeBusy, juce::dontSendNotification);
+    wholeBtn.setButtonText (wholeListening ? "STOP" : (ws != AutoTameProcessor::wholeIdle ? "CANCEL" : "WHOLE SONG"));
 
     const float secs = proc.learnedSeconds();
+    const juce::String bandsSoFar = juce::String (nb) + (nb == 1 ? " band" : " bands") + " so far.";
     juce::String st;
-    if (learning)
+    if (ws == AutoTameProcessor::wholeReading)
+        st = "Reading the vocal from this track... " + juce::String ((int) (proc.getWholeProgress() * 100)) + "%";
+    else if (ws == AutoTameProcessor::wholeAnalysing)
+        st = "Learning the whole song... " + juce::String ((int) (proc.getWholeProgress() * 100)) + "%";
+    else if (ws == AutoTameProcessor::wholeArmed)
+        st = "Press play: AutoTame listens to the whole song and stops by itself when playback stops.";
+    else if (wholeListening)
+        st = "Listening to the whole song: " + timeText (secs) + " of voice, " + bandsSoFar + " Stops when playback stops.";
+    else if (learning)
     {
-        if (secs < 4.0f) st = "Listening... play the vocal. Bands appear after a few seconds of singing.";
-        else st = "Listening: " + timeText (secs) + " of voice, " + juce::String (nb) + (nb == 1 ? " band" : " bands")
-                  + " so far. Press STOP LEARNING when the part is done.";
+        if (secs < 4.0f) st = adding ? "Adding: play the section. Earlier corrections stay."
+                                     : "Listening... play the vocal. Bands appear after a few seconds of singing.";
+        else st = (adding ? "Adding: " : "Listening: ") + timeText (secs) + " of voice, " + bandsSoFar
+                  + (adding ? " Press STOP ADDING when the section is done." : " Press STOP LEARNING when the part is done.");
     }
+    else if (proc.getWholeMessage().isNotEmpty())
+        st = proc.getWholeMessage();
     else if (nb > 0 || snap.lowCutHz > 0)
     {
         st = juce::String (nb) + (nb == 1 ? " correction" : " corrections") + " learned";
         if (secs > 0) st << " from " << timeText (secs) << " of voice";
-        st << ". Tweak AMOUNT to taste.";
+        st << ". Tweak AMOUNT to taste. Right-click one to remove it.";
         if (proc.getListenBand() >= 0) st = "Listening to what one band removes. Click the headphones again to go back.";
     }
     else
-        st = "Press LEARN, then play the vocal (a full verse or the whole song).";
-    if (snap.makeupDb > 0.05f && ! learning && proc.getListenBand() < 0) st << "   Auto gain +" << juce::String (snap.makeupDb, 1) << " dB";
+        st = "Press WHOLE SONG to learn it all, or LEARN and play one part.";
+    if (snap.makeupDb > 0.05f && ! learning && ws == AutoTameProcessor::wholeIdle && proc.getListenBand() < 0)
+        st << "   Auto gain +" << juce::String (snap.makeupDb, 1) << " dB";
     if (st != status) { status = st; repaint (learnStrip); }
 
-    if (learning) { pulse += 0.12f; learnBtn.setColour (juce::TextButton::buttonOnColourId, accent.interpolatedWith (text, 0.25f + 0.25f * std::sin (pulse))); }
-    else learnBtn.setColour (juce::TextButton::buttonOnColourId, accent);
+    pulse += 0.12f;
+    const auto pulsing = accent.interpolatedWith (text, 0.25f + 0.25f * std::sin (pulse));
+    learnBtn.setColour (juce::TextButton::buttonOnColourId, fresh ? pulsing : accent);
+    addBtn.setColour (juce::TextButton::buttonOnColourId, adding ? pulsing : accent);
+    wholeBtn.setColour (juce::TextButton::buttonOnColourId, wholeBusy ? pulsing : accent);
 }
 
 void AutoTameEditor::paint (juce::Graphics& g)
@@ -721,11 +819,11 @@ void AutoTameEditor::paint (juce::Graphics& g)
     g.setColour (panelEdge);
     g.drawRoundedRectangle (learnStrip.toFloat().reduced (0.5f), 8.0f * s, 1.0f);
     auto stText = learnStrip.reduced ((int) (12 * s), 0)
-                            .withTrimmedLeft (learnBtn.getRight() - learnStrip.getX())
+                            .withTrimmedLeft (wholeBtn.getRight() - learnStrip.getX())
                             .withTrimmedRight (learnStrip.getRight() - keepBtn.getX() + (int) (8 * s));
-    g.setColour (proc.isLearning() ? text : textDim.brighter (0.25f));
-    g.setFont (juce::FontOptions (12.5f * s));
-    g.drawFittedText (status, stText, juce::Justification::centredLeft, 2);
+    g.setColour (proc.isLearning() || proc.getWholeState() != AutoTameProcessor::wholeIdle ? text : textDim.brighter (0.25f));
+    g.setFont (juce::FontOptions (12.0f * s));
+    g.drawFittedText (status, stText, juce::Justification::centredLeft, 3, 0.85f);
 
     // controls panel
     g.setColour (panel);
@@ -762,13 +860,17 @@ void AutoTameEditor::resized()
     r.reduce (S (12), 0);
     r.removeFromBottom (S (12));
 
-    learnStrip = r.removeFromTop (S (54));
+    learnStrip = r.removeFromTop (S (60));
     {
-        auto ls = learnStrip.reduced (S (10), S (9));
-        learnBtn.setBounds (ls.removeFromLeft (S (150)));
-        clearBtn.setBounds (ls.removeFromRight (S (70)));
-        ls.removeFromRight (S (8));
-        keepBtn.setBounds (ls.removeFromRight (S (130)));
+        auto ls = learnStrip.reduced (S (10), S (12));
+        learnBtn.setBounds (ls.removeFromLeft (S (128)));
+        ls.removeFromLeft (S (6));
+        addBtn.setBounds (ls.removeFromLeft (S (118)));
+        ls.removeFromLeft (S (6));
+        wholeBtn.setBounds (ls.removeFromLeft (S (112)));
+        clearBtn.setBounds (ls.removeFromRight (S (64)));
+        ls.removeFromRight (S (6));
+        keepBtn.setBounds (ls.removeFromRight (S (122)));
     }
     r.removeFromTop (S (10));
 

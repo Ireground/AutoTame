@@ -40,8 +40,9 @@ struct BandSpec
 
 struct AnalysisResult
 {
+    static constexpr int kMax = 10;
     int numBands = 0;
-    std::array<BandSpec, 6> bands {};
+    std::array<BandSpec, kMax> bands {};
     float lowCutHz = 0.0f;
     float lowNoteHz = 0.0f, highNoteHz = 0.0f;
 };
@@ -295,7 +296,7 @@ public:
         int nres = 0;
         for (auto& pk : peaks)
         {
-            if (pk.kind == 0 || pk.r < 4.0 || pk.f < 150.0 || pk.f > 1500.0 || nres >= 3) continue;
+            if (pk.kind == 0 || pk.r < 4.0 || pk.f < 150.0 || pk.f > 1500.0 || nres >= 5) continue;
             BandSpec s;
             s.type = BandSpec::bell;
             const double range = std::min (8.0, std::max (3.0, std::round (pk.r)));
@@ -495,4 +496,49 @@ private:
     std::array<double, 2> evhn {};
     long activeFrames = 0, voicedFrames = 0;
 };
+//==============================================================================
+// Joins several analyses (the whole song plus its sections) into one set of bands.
+// A resonance found in any section is kept, judged by how strong it is where it shows up,
+// so a problem that lives in one chorus is not averaged away by the rest of the song.
+inline AnalysisResult mergeResults (const AnalysisResult& whole, const std::vector<AnalysisResult>& parts)
+{
+    std::vector<BandSpec> res, harsh, sib;
+    auto addTo = [] (std::vector<BandSpec>& list, const BandSpec& b, double octaves)
+    {
+        for (auto& e : list)
+            if (e.type == b.type && std::abs (std::log2 (e.freq / b.freq)) < octaves)
+            {
+                if (b.residual > e.residual) e = b;
+                return;
+            }
+        list.push_back (b);
+    };
+    auto take = [&] (const AnalysisResult& r)
+    {
+        for (int i = 0; i < r.numBands; ++i)
+        {
+            const auto& b = r.bands[(size_t) i];
+            if (b.kind == BandSpec::harsh)          addTo (harsh, b, 1.0);   // one harsh band
+            else if (b.kind == BandSpec::sibilance) addTo (sib, b, 4.0);     // one sibilance band
+            else                                    addTo (res, b, 1.0 / 6.0);
+        }
+    };
+    take (whole);
+    for (auto& r : parts) take (r);
+
+    auto byStrength = [] (const BandSpec& a, const BandSpec& b) { return a.residual > b.residual; };
+    std::sort (res.begin(), res.end(), byStrength);
+    std::sort (harsh.begin(), harsh.end(), byStrength);
+    std::sort (sib.begin(), sib.end(), byStrength);
+
+    AnalysisResult out = whole;
+    out.numBands = 0;
+    const int maxRes = AnalysisResult::kMax - (harsh.empty() ? 0 : 1) - (sib.empty() ? 0 : 1);
+    for (size_t i = 0; i < res.size() && (int) i < std::min (maxRes, 8); ++i) out.bands[(size_t) out.numBands++] = res[i];
+    if (! harsh.empty()) out.bands[(size_t) out.numBands++] = harsh.front();
+    if (! sib.empty())   out.bands[(size_t) out.numBands++] = sib.front();
+    if (whole.lowCutHz <= 0)
+        for (auto& r : parts) if (r.lowCutHz > 0) out.lowCutHz = out.lowCutHz > 0 ? std::min (out.lowCutHz, r.lowCutHz) : r.lowCutHz;
+    return out;
+}
 } // namespace at

@@ -5,8 +5,11 @@ Automatic vocal resonance tamer (VST3). It listens to a vocal, works out what ne
 ## How to use
 
 1. Put AutoTame on the vocal track, early in the chain (before compression).
-2. Press **LEARN** and play the vocal: a full verse, or the whole song.
-3. Press **STOP LEARNING** when the part is done. The bands it found show up in the list on the right, each with an on/off switch.
+2. Pick how to learn:
+   - **WHOLE SONG**: one click. In REAPER it reads this track's audio straight away (no playback needed) and learns the whole song in a few seconds. In other hosts, or if the track can't be read, press play and let the song run: it stops by itself when playback stops. Every 30-second section is judged on its own too, so a resonance that only shows up in one part is still caught.
+   - **LEARN**: starts over. Play a part of the vocal, then press **STOP LEARNING**.
+   - **ADD SECTION**: learn another part and add its corrections to the ones you already have (nothing is lost).
+3. The bands it found show up in the list on the right (up to 10), each with an on/off switch. Right-click a band (in the list or on the graph) to remove it.
 4. Adjust **AMOUNT** to taste. 100% brings each problem back to normal.
 
 ## What it finds and fixes

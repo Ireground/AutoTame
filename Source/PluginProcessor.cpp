@@ -19,13 +19,16 @@ void AnalysisThread::run()
             // drop anything left over from an earlier pass
             proc.fifo.reset();
             proc.analyzer.reset();
+            proc.segAnalyzer.reset();
             sinceAnalysis = 0;
             proc.voicedSeconds.store (0.0f);
         }
 
         const bool keep = proc.pKeep->load() > 0.5f;
-        const bool active = proc.learning.load() || keep;
-        proc.analyzer.setForgetting (keep && ! proc.learning.load());
+        const bool learningNow = proc.learning.load();
+        const bool active = learningNow || keep;
+        const bool whole = learningNow && proc.learnMode.load() == AutoTameProcessor::modeWhole;
+        proc.analyzer.setForgetting (keep && ! learningNow);
 
         int ready = proc.fifo.getNumReady();
         while (ready > 0)
@@ -37,27 +40,71 @@ void AnalysisThread::run()
             if (n2 > 0) std::copy (proc.fifoBuf.begin() + s2, proc.fifoBuf.begin() + s2 + n2, tmp.begin() + n1);
             proc.fifo.finishedRead (n1 + n2);
             proc.analyzer.push (tmp.data(), n1 + n2);
+            if (whole) proc.segAnalyzer.push (tmp.data(), n1 + n2);
             sinceAnalysis += n1 + n2;
             ready -= n1 + n2;
         }
         proc.voicedSeconds.store ((float) proc.analyzer.activeSeconds());
 
+        auto publish = [this] (const at::AnalysisResult& r, bool lockAfter, bool final)
+        {
+            const juce::SpinLock::ScopedLockType sl (proc.resultLock);
+            proc.pendingResult = r;
+            proc.pendingLockAfter = lockAfter;
+            proc.pendingFinal = final;
+            proc.resultVersion.fetch_add (1);
+        };
+
         const bool finish = proc.learnFinishRequest.exchange (false);
         // New bands every second while learning (every 4 s while keep-learning)
-        const int every = (int) (proc.sr * (proc.learning.load() ? 1.0 : 4.0));
-        if ((active && sinceAnalysis >= every) || finish || (wasLearning && ! active))
+        const int every = (int) (proc.sr * (learningNow ? 1.0 : 4.0));
+        if (finish || (wasLearning && ! active))
+        {
+            // Final word. Whole song: the whole-song view is added beside the sections' bands.
+            sinceAnalysis = 0;
+            at::AnalysisResult r;
+            if (proc.analyzer.analyze (r)) publish (r, false, true);
+            else                           publish (at::AnalysisResult(), false, true);
+        }
+        else if (active && sinceAnalysis >= every)
         {
             sinceAnalysis = 0;
             at::AnalysisResult r;
-            if (proc.analyzer.analyze (r))
+            if (whole)
             {
-                const juce::SpinLock::ScopedLockType sl (proc.resultLock);
-                proc.pendingResult = r;
-                proc.resultVersion.fetch_add (1);
+                // Whole song, listening: learn 30 s sections one after another and keep each one's bands.
+                const bool sectionDone = proc.segAnalyzer.activeSeconds() >= 30.0;
+                if (proc.segAnalyzer.analyze (r)) publish (r, sectionDone, false);
+                if (sectionDone) proc.segAnalyzer.reset();
             }
+            else if (proc.analyzer.analyze (r))
+                publish (r, false, false);
         }
         wasLearning = active;
     }
+}
+
+//==============================================================================
+void WholeSongThread::run()
+{
+    at::WholeSongResult r;
+    const bool ok = at::analyseWholeSong (proc.wholeAudio, proc.sr, r, proc.wholeCancel, proc.wholeProgress);
+    proc.wholeAudio.clear();
+    proc.wholeAudio.shrink_to_fit();
+    if (proc.wholeCancel.load()) { proc.wholeState.store (AutoTameProcessor::wholeIdle); return; }
+    if (! ok || r.numBands == 0)
+    {
+        proc.setWholeMessage (ok ? "Whole song: no resonances strong enough to correct. The vocal is in good shape."
+                                 : "Whole song: not enough singing found on this track (it needs at least a few seconds).");
+        if (ok) proc.publishBands (r.bands, r.lowCutHz);
+    }
+    else
+    {
+        proc.publishBands (r.bands, r.lowCutHz);
+        proc.setWholeMessage ({});
+    }
+    proc.voicedSeconds.store (r.voicedSeconds);
+    proc.wholeState.store (AutoTameProcessor::wholeIdle);
 }
 
 //==============================================================================
@@ -92,14 +139,20 @@ AutoTameProcessor::AutoTameProcessor()
     pDelta    = apvts.getRawParameterValue ("delta");
     pOut      = apvts.getRawParameterValue ("out");
     for (auto& e : enableCmd) e.store (-1);
+    for (auto& r : removeCmd) r.store (false);
 
     analyzer.prepare (sr);
+    segAnalyzer.prepare (sr);
     engine.prepare (sr);
     worker.startThread (juce::Thread::Priority::low);
 }
 
 AutoTameProcessor::~AutoTameProcessor()
 {
+    stopTimer();
+    reaper.end();
+    wholeCancel.store (true);
+    wholeWorker.stopThread (4000);
     worker.stopThread (2000);
 }
 
@@ -119,6 +172,7 @@ void AutoTameProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         // the analysis thread must not run while the analyzer is rebuilt
         worker.stopThread (2000);
         analyzer.prepare (sr);
+        segAnalyzer.prepare (sr);
         fifo.reset();
         worker.startThread (juce::Thread::Priority::low);
     }
@@ -129,23 +183,101 @@ void AutoTameProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 }
 
 //==============================================================================
-void AutoTameProcessor::startLearning()
+void AutoTameProcessor::startLearning (bool addToLearned)
 {
+    cancelWholeSong();
+    setWholeMessage ({});
+    lockCmd.store (addToLearned ? 1 : 2);   // Add section keeps what is there; Learn starts over
+    learnMode.store (addToLearned ? modeAdd : modeFresh);
     learnResetRequest.store (true);
     learning.store (true);
 }
 
 void AutoTameProcessor::stopLearning()
 {
+    if (wholeState.load() == wholeArmed) { wholeState.store (wholeIdle); learnMode.store (modeNone); return; }
     learning.store (false);
     learnFinishRequest.store (true);
 }
 
 void AutoTameProcessor::clearBands()
 {
+    cancelWholeSong();
+    setWholeMessage ({});
     learning.store (false);
+    learnMode.store (modeNone);
     clearRequest.store (true);
     learnResetRequest.store (true);
+}
+
+void AutoTameProcessor::removeBand (int index)
+{
+    if (index >= 0 && index < at::Engine::kMaxBands) removeCmd[(size_t) index].store (true);
+    if (listenBand.load() == index) listenBand.store (-1);
+}
+
+//==============================================================================
+// Learn whole song. In REAPER: read the track's audio (no playback needed) and analyse it.
+// Elsewhere, or if the track can't be read: wait for play, then listen to the whole song.
+void AutoTameProcessor::startWholeSong()
+{
+    if (learning.load()) stopLearning();
+    cancelWholeSong();
+    setWholeMessage ({});
+
+    juce::String error;
+    if (reaper.isReaper() && reaper.begin (sr, error))
+    {
+        wholeAudio.clear();
+        wholeAudio.reserve ((size_t) (sr * 60.0 * 6.0));
+        wholeProgress.store (0.0f);
+        wholeCancel.store (false);
+        wholeState.store (wholeReading);
+        startTimerHz (30);
+        return;
+    }
+    if (reaper.isReaper()) setWholeMessage ("Couldn't read the track (" + error + "), so: press play and let the whole song run.");
+    wholeState.store (wholeArmed);   // processBlock starts learning when the transport plays
+    learnMode.store (modeWhole);
+}
+
+void AutoTameProcessor::cancelWholeSong()
+{
+    stopTimer();
+    reaper.end();
+    if (wholeWorker.isThreadRunning()) { wholeCancel.store (true); wholeWorker.stopThread (4000); }
+    wholeCancel.store (false);
+    const int st = wholeState.load();
+    if (st != wholeIdle) wholeState.store (wholeIdle);
+    if (st == wholeArmed) learnMode.store (modeNone);
+}
+
+void AutoTameProcessor::timerCallback()
+{
+    if (wholeState.load() != wholeReading) { stopTimer(); return; }
+    // about 20 seconds of audio per tick keeps REAPER responsive
+    const bool more = reaper.read (wholeAudio, 20.0);
+    wholeProgress.store (0.25f * reaper.progress());
+    if (more) return;
+
+    stopTimer();
+    reaper.end();
+    wholeState.store (wholeAnalysing);
+    wholeCancel.store (false);
+    wholeWorker.startThread (juce::Thread::Priority::low);
+}
+
+void AutoTameProcessor::publishBands (const std::array<at::BandInfo, at::Engine::kMaxBands>& bands, float lowCut)
+{
+    {
+        const juce::SpinLock::ScopedLockType sl (restoreLock);
+        restoreBands = bands;
+        restoreLowCut = lowCut;
+        restorePending.store (true);
+    }
+    const juce::SpinLock::ScopedLockType sl (snapLock);
+    snap.bands = bands;
+    snap.lowCutHz = lowCut;
 }
 
 void AutoTameProcessor::setBandEnabled (int index, bool on)
@@ -171,6 +303,35 @@ void AutoTameProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     // ---- messages from the GUI / state / analysis
     if (clearRequest.exchange (false)) engine.clearBands();
 
+    // Learn whole song without REAPER's help: start with the transport, stop when it stops
+    {
+        bool playing = false;
+        if (auto* ph = getPlayHead())
+            if (auto pos = ph->getPosition()) playing = pos->getIsPlaying();
+        if (wholeState.load() == wholeArmed && playing)
+        {
+            wholeState.store (wholeIdle);
+            engine.clearBands();
+            learnMode.store (modeWhole);
+            learnResetRequest.store (true);
+            learning.store (true);
+        }
+        else if (learnMode.load() == modeWhole && learning.load() && wasPlaying && ! playing)
+        {
+            learning.store (false);
+            learnFinishRequest.store (true);
+        }
+        wasPlaying = playing;
+    }
+
+    {
+        const int lc = lockCmd.exchange (0);
+        if (lc == 1) engine.lockAll();
+        else if (lc == 2) engine.unlockAll();
+    }
+    for (int i = 0; i < at::Engine::kMaxBands; ++i)
+        if (removeCmd[(size_t) i].exchange (false)) engine.removeBand (i);
+
     if (restorePending.load())
     {
         const juce::SpinLock::ScopedTryLockType tl (restoreLock);
@@ -189,7 +350,9 @@ void AutoTameProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         const juce::SpinLock::ScopedTryLockType tl (resultLock);
         if (tl.isLocked())
         {
-            engine.applyAnalysis (pendingResult);
+            if (pendingResult.numBands > 0 || pendingResult.lowCutHz > 0) engine.applyAnalysis (pendingResult);
+            if (pendingLockAfter) engine.lockAll();
+            if (pendingFinal) { engine.unlockAll(); learnMode.store (modeNone); }
             appliedVersion = v;
         }
     }

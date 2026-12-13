@@ -21,6 +21,7 @@ const juce::Colour cLow     { 0xff7fb2e5 };   // low cut
 juce::Colour bandColour (int kind);
 juce::String bandName (const at::BandSpec&);
 juce::String bandDetail (const at::BandSpec&);
+void showRemoveMenu (AutoTameProcessor&, int slot, const at::BandSpec&, juce::Component* target);
 
 class LookAndFeel : public juce::LookAndFeel_V4
 {
@@ -42,6 +43,7 @@ public:
     explicit SpectrumDisplay (AutoTameProcessor& p);
     void update (const UiSnapshot& s, float amount);
     void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
     float scale = 1.0f;
 
 private:
@@ -71,7 +73,7 @@ public:
 
 private:
     struct Row { int slot = -1; bool lowCut = false; };
-    float rowHeight() const { return 40.0f * scale; }
+    float rowHeight() const;
     juce::Rectangle<float> rowBounds (int r) const;
     juce::Rectangle<float> switchArea (juce::Rectangle<float> row) const;
     juce::Rectangle<float> listenArea (juce::Rectangle<float> row) const;
@@ -111,7 +113,8 @@ private:
     SpectrumDisplay spectrum;
     BandList bandList;
     Knob amount, output;
-    juce::TextButton learnBtn { "LEARN" }, keepBtn { "KEEP LEARNING" }, clearBtn { "CLEAR" };
+    juce::TextButton learnBtn { "LEARN" }, addBtn { "ADD SECTION" }, wholeBtn { "WHOLE SONG" };
+    juce::TextButton keepBtn { "KEEP LEARNING" }, clearBtn { "CLEAR" };
     juce::TextButton saveBtn { "SAVE PROFILE" }, loadBtn { "LOAD PROFILE" }, deltaBtn { "DELTA" };
     juce::TextButton lowCutBtn { "LOW CUT" }, autoGainBtn { "AUTO GAIN" };
     std::array<juce::TextButton, 3> speedBtns;

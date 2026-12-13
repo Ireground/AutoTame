@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(AutoTame VERSION 1.0.0)
+project(AutoTame VERSION 1.1.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,7 +32,21 @@ juce_add_plugin(AutoTame
 
 target_sources(AutoTame PRIVATE
     Source/PluginProcessor.cpp
-    Source/PluginEditor.cpp)
+    Source/PluginEditor.cpp
+    Source/ReaperBridge.cpp)
+
+# Needed for the REAPER extension interface (Steinberg headers shipped with JUCE)
+if(DEFINED JUCE_DIR)
+    set(AUTOTAME_JUCE_ROOT ${JUCE_DIR})
+else()
+    set(AUTOTAME_JUCE_ROOT ${juce_SOURCE_DIR})
+endif()
+target_include_directories(AutoTame PRIVATE
+    ${AUTOTAME_JUCE_ROOT}/modules/juce_audio_processors/format_types/VST3_SDK)
+
+if(MSVC)
+    target_compile_options(AutoTame PRIVATE /bigobj)
+endif()
 
 target_compile_definitions(AutoTame PUBLIC
     JUCE_WEB_BROWSER=0
